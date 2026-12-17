@@ -1,0 +1,23 @@
+{
+  "name": "nemesis-testbed",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --no-file-parallelism",
+    "coverage": "vitest run --no-file-parallelism --coverage --coverage.provider=v8 --coverage.include=src/**/*.ts --coverage.reporter=lcovonly"
+  },
+  "dependencies": {
+    "fastify": "5.12.10",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@vitest/coverage-v8": "4.1.12",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "4.1.12"
+  }
+}
