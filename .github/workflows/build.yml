@@ -6,8 +6,47 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 jobs:
+  test:
+    name: Typecheck and test public sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install locked dependencies in the runner image
+        run: docker build --pull --tag testbed-deps .
+      - name: Run strict TypeScript and Vitest without network or credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d src && test -d tests
+          mkdir -p "$RUNNER_TEMP/report"
+          docker run --rm --pull=never --network=none --read-only --user=10001:10001 \
+            --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128 --cpus=2 --memory=1g \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+            --mount "type=bind,source=$PWD/package.json,target=/work/package.json,readonly" \
+            --mount "type=bind,source=$PWD/tsconfig.json,target=/work/tsconfig.json,readonly" \
+            --mount "type=bind,source=$PWD/src,target=/work/src,readonly" \
+            --mount "type=bind,source=$PWD/tests,target=/work/tests,readonly" \
+            testbed-deps sh -ec '
+              npm run typecheck >&2
+              npm run coverage -- --no-cache --coverage.reportsDirectory=/tmp/coverage >&2
+              cat /tmp/coverage/lcov.info
+            ' > "$RUNNER_TEMP/report/lcov.info"
+          test -s "$RUNNER_TEMP/report/lcov.info"
+          test "$(wc -c < "$RUNNER_TEMP/report/lcov.info")" -le 4194304
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: public-lcov
+          path: ${{ runner.temp }}/report/lcov.info
+          if-no-files-found: error
+          retention-days: 1
   build:
-    name: Build and analyze
+    name: Analyze public sources
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -15,21 +54,44 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
-      # This step should build, test and generate coverage reports
-      # - name: Build and test
-      #   run: <build + test + generate coverage reports>
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: public-lcov
+          path: ${{ runner.temp }}/report
+      - name: Restrict coverage to public TypeScript sources
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          report = pathlib.Path(os.environ['RUNNER_TEMP'], 'report', 'lcov.info')
+          if not 0 < report.stat().st_size <= 4194304:
+              raise ValueError('Invalid public coverage size')
+          sources = [line[3:] for line in report.read_text(encoding='utf-8').splitlines() if line.startswith('SF:')]
+          expected = {p.as_posix() for p in pathlib.Path('src').rglob('*.ts')}
+          if not expected or set(sources) != expected:
+              raise ValueError('Coverage must include every TypeScript source')
+          for name in sources:
+              path = pathlib.Path(name)
+              if not re.fullmatch(r'src/(?:[\w-]+/)*[\w.-]+\.ts', name) or not path.is_file() or not path.resolve().is_relative_to(pathlib.Path.cwd() / 'src'):
+                  raise ValueError('Unexpected coverage source')
+          PY
       - name: Cache SonarQube packages
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
           restore-keys: ${{ runner.os }}-sonar
-      - uses: SonarSource/sonarqube-auth-action@v1.2
+      - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
         id: auth
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           args: >
+            -Dsonar.sources=.
+            -Dsonar.tests=tests
+            -Dsonar.test.inclusions=tests/**/*.ts
+            -Dsonar.javascript.lcov.reportPaths=${{ runner.temp }}/report/lcov.info
             -Dsonar.organization=siddharthmadhavan
             -Dsonar.projectKey=SiddharthMadhavan_nemesis-testbed
